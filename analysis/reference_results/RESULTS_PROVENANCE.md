@@ -35,8 +35,12 @@ Implemented training protocol (code + manifests):
 3. Refit on **all** outer-train children for `best_epoch` epochs.
 4. Score outer test once (never as Keras `validation_data`).
 
-Implemented preprocessing (code + README):
+Implemented preprocessing (code + README), **after the training-only augmentation fix**:
 
-- 20 fps timeline, T=20, 224², uniform∪high-motion sampling, augmentation **enabled**.
+- 20 fps timeline, T=20, 224², uniform∪high-motion sampling.
+- Stochastic augmentation on **training batches inside each fold only**. Monitor and test clips use the deterministic RGB decode.
+- ResNet-50 embeddings use caffe preprocessing (`src/resnet_preprocess.py`), not raw `[0, 1]` frames.
+- The eighth motion feature is the active-pixel fraction, not a second copy of mean Farneback magnitude.
+- Cue extractors read RGB frames (`src/cues.py`).
 
-Manuscript PDF text must match these statements; if the PDF still says “augmentation off” or “uniform linspace only,” that is a PDF edit, not a repository protocol.
+The frozen prediction files in this directory were produced **before** those corrections. They remain the archived numerical package for the previous pipeline. They are not outputs of the corrected code, and the manuscript table numbers must be recomputed from a new run before they are described as macro metrics from this protocol.

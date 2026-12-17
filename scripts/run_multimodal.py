@@ -22,16 +22,11 @@ import logging
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from datetime import datetime
 from typing import Dict, List, Tuple, Optional, Any
 import warnings
 import atexit
 import signal
 import tensorflow as tf
-import cv2
-import mediapipe as mp
-from scipy.spatial import distance
-from dataclasses import dataclass
 
 # Suppress all warnings
 warnings.filterwarnings('ignore')
@@ -165,213 +160,11 @@ def load_data(config: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray, np.ndarra
         logger.error(f"Data loading failed: {e}")
         raise
 
-# Feature Extractors from multimodal-ok_1nd_April.py
-@dataclass
-class FeatureMetadata:
-    """Metadata for extracted features"""
-    name: str
-    shape: tuple
-    description: str 
-
-class MotionFeatureExtractor:
-    """
-    Extracts motion features using optical flow.
-    Output shape: (num_frames, 8)
-    Features: [mean_magnitude, std_magnitude, max_magnitude, mean_angle, 
-              std_angle, motion_direction_x, motion_direction_y, motion_intensity]
-    """
-    def __init__(self): 
-        self.flow_params = dict(
-            pyr_scale=0.5,
-            levels=3,
-            winsize=15,
-            iterations=3,
-            poly_n=5,
-            poly_sigma=1.2,
-            flags=0
-        )
-
-    def extract(self, frames: np.ndarray) -> Optional[np.ndarray]:
-        try:
-            motion_features = []
-            prev_frame = cv2.cvtColor(frames[0], cv2.COLOR_BGR2GRAY)
-            
-            for frame in frames[1:]:
-                curr_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                
-                # Calculate optical flow
-                flow = cv2.calcOpticalFlowFarneback(
-                    prev_frame, curr_frame, None, **self.flow_params
-                )
-                
-                # Calculate magnitude and angle
-                magnitude, angle = cv2.cartToPolar(flow[..., 0], flow[..., 1])
-                
-                # Extract motion statistics
-                mean_mag = np.mean(magnitude)
-                std_mag = np.std(magnitude)
-                max_mag = np.max(magnitude)
-                mean_angle = np.mean(angle)
-                std_angle = np.std(angle)
-                
-                # Calculate motion direction
-                motion_dir_x = np.mean(flow[..., 0])
-                motion_dir_y = np.mean(flow[..., 1])
-                
-                # Calculate motion intensity
-                motion_intensity = np.mean(np.sqrt(flow[..., 0]**2 + flow[..., 1]**2))
-                
-                features = [
-                    mean_mag, std_mag, max_mag, mean_angle, std_angle,
-                    motion_dir_x, motion_dir_y, motion_intensity
-                ]
-                motion_features.append(features)
-                prev_frame = curr_frame
-            
-            # Handle first frame (no motion)
-            motion_features.insert(0, [0] * 8)
-            
-            features_array = np.array(motion_features)
-            logger.info(f"Extracted motion features with shape {features_array.shape}")
-            return features_array
-
-        except Exception as e:
-            logger.error(f"Error in motion feature extraction: {str(e)}")
-            return None
-
-class FacialFeatureExtractor:
-    """
-    Extracts facial features using MediaPipe Face Mesh.
-    Output shape: (num_frames, 15)
-    Features: [eye_aspect_ratio_left, eye_aspect_ratio_right, mouth_aspect_ratio,
-              eye_distance, eyebrow_height, mouth_height, face_width, face_height,
-              nose_tip_position_x, nose_tip_position_y, face_tilt,
-              left_eye_openness, right_eye_openness, mouth_openness, smile_ratio]
-    """
-    
-    def __init__(self):
-        self.face_mesh = mp.solutions.face_mesh.FaceMesh(
-            max_num_faces=2,
-            min_detection_confidence=0.6,
-            min_tracking_confidence=0.6
-        )
-
-    def _calculate_eye_aspect_ratio(self, eye_landmarks: np.ndarray) -> float:
-        """Calculate the eye aspect ratio"""
-        vertical_dist = (
-            distance.euclidean(eye_landmarks[1], eye_landmarks[5]) +
-            distance.euclidean(eye_landmarks[2], eye_landmarks[4])
-        ) / 2
-        horizontal_dist = distance.euclidean(eye_landmarks[0], eye_landmarks[3])
-        return vertical_dist / horizontal_dist if horizontal_dist > 0 else 0
-
-    def extract(self, frames: np.ndarray) -> Optional[np.ndarray]:
-        try:
-            facial_features = []
-            
-            for frame in frames:
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                results = self.face_mesh.process(frame_rgb)
-                
-                if results.multi_face_landmarks:
-                    landmarks = np.array([[lm.x, lm.y, lm.z] 
-                                        for lm in results.multi_face_landmarks[0].landmark])
-                    
-                    # Extract facial measurements
-                    left_eye = landmarks[33:38]
-                    right_eye = landmarks[133:138]
-                    mouth_points = landmarks[0:17]
-                    
-                    features = [
-                        self._calculate_eye_aspect_ratio(left_eye),
-                        self._calculate_eye_aspect_ratio(right_eye),
-                        distance.euclidean(mouth_points[0], mouth_points[6]),  # mouth ratio
-                        distance.euclidean(landmarks[33], landmarks[133]),     # eye distance
-                        np.mean([landmarks[66][1], landmarks[105][1]]),       # eyebrow height
-                        distance.euclidean(landmarks[0], landmarks[17]),      # mouth height
-                        distance.euclidean(landmarks[234], landmarks[454]),   # face width
-                        distance.euclidean(landmarks[10], landmarks[152]),    # face height
-                        landmarks[4][0],                                      # nose tip x
-                        landmarks[4][1],                                      # nose tip y
-                        np.arctan2(landmarks[33][1] - landmarks[133][1],     # face tilt
-                                 landmarks[33][0] - landmarks[133][0]),
-                        np.mean([landmarks[159][2], landmarks[145][2]]),     # left eye openness
-                        np.mean([landmarks[386][2], landmarks[374][2]]),     # right eye openness
-                        np.mean([landmarks[13][2], landmarks[14][2]]),       # mouth openness
-                        distance.euclidean(landmarks[61], landmarks[291])     # smile ratio
-                    ]
-                else:
-                    features = [0] * 15  # No face detected
-                    
-                facial_features.append(features)
-            
-            features_array = np.array(facial_features)
-            logger.info(f"Extracted facial features with shape {features_array.shape}")
-            return features_array
-
-        except Exception as e:
-            logger.error(f"Error in facial feature extraction: {str(e)}")
-            return None
-
-class GestureFeatureExtractor:
-    """
-    Extracts gesture features using MediaPipe Hands.
-    Output shape: (num_frames, 45) - 21 landmarks x 2 coordinates (x, y) + 3 metrics
-    """
-    def __init__(self):
-        self.hands = mp.solutions.hands.Hands(
-            static_image_mode=False,
-            max_num_hands=4,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5
-        )
-        
-    def extract(self, frames: np.ndarray) -> Optional[np.ndarray]:
-        try:
-            gesture_features = []
-            
-            for frame in frames:
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                results = self.hands.process(frame_rgb)
-                
-                frame_features = []
-                if results.multi_hand_landmarks:
-                    # Get the first hand's landmarks
-                    hand_landmarks = results.multi_hand_landmarks[0]
-                    
-                    # Extract x, y coordinates for each landmark
-                    for landmark in hand_landmarks.landmark:
-                        frame_features.extend([landmark.x, landmark.y])
-                        
-                    # Calculate additional gesture metrics
-                    # Distance between thumb tip and index finger tip (pinch)
-                    thumb_tip = np.array([hand_landmarks.landmark[4].x, hand_landmarks.landmark[4].y])
-                    index_tip = np.array([hand_landmarks.landmark[8].x, hand_landmarks.landmark[8].y])
-                    pinch_distance = np.linalg.norm(thumb_tip - index_tip)
-                    
-                    # Overall hand spread (distance between thumb tip and pinky tip)
-                    pinky_tip = np.array([hand_landmarks.landmark[20].x, hand_landmarks.landmark[20].y])
-                    hand_spread = np.linalg.norm(thumb_tip - pinky_tip)
-                    
-                    # Hand orientation (angle between middle finger and palm)
-                    wrist = np.array([hand_landmarks.landmark[0].x, hand_landmarks.landmark[0].y])
-                    middle_tip = np.array([hand_landmarks.landmark[12].x, hand_landmarks.landmark[12].y])
-                    orientation = np.arctan2(middle_tip[1] - wrist[1], middle_tip[0] - wrist[0])
-                    
-                    frame_features.extend([pinch_distance, hand_spread, orientation])
-                else:
-                    # If no hand detected, fill with zeros
-                    frame_features = [0.0] * 45  # 21 landmarks * 2 + 3 metrics
-                
-                gesture_features.append(frame_features)
-            
-            features_array = np.array(gesture_features)
-            logger.info(f"Extracted gesture features with shape {features_array.shape}")
-            return features_array
-
-        except Exception as e:
-            logger.error(f"Error in gesture feature extraction: {str(e)}")
-            return None
+from src.cues import (  # noqa: E402
+    FacialFeatureExtractor,
+    GestureFeatureExtractor,
+    MotionFeatureExtractor,
+)
 
 def sample_frames(
     video_path: str,
@@ -407,16 +200,18 @@ def process_multimodal_data(
     labels: List[int],
     config: Dict[str, Any],
 ) -> Tuple[List[np.ndarray], np.ndarray, np.ndarray]:
-    """Extract real motion/face/hands features from videos.
+    """Deterministic cue matrix. Does not augment.
 
-    Failed decodes / extractors are skipped.
-    Returns ``(X, y_kept, keep_indices)`` so callers can filter ChildID groups.
+    Training must pass RGB clips into cross-validation so augmentation stays
+    inside the training batches. This helper is for inspection only.
     """
     try:
         logger.info("Processing multimodal data with motion, facial, and gesture features...")
 
         labels_arr = np.asarray(labels, dtype=np.int32)
-        motion_extractor = MotionFeatureExtractor()
+        motion_extractor = MotionFeatureExtractor(
+            threshold=float(config.get("motion_active_threshold", 1.0))
+        )
         facial_extractor = FacialFeatureExtractor()
         gesture_extractor = GestureFeatureExtractor()
 
@@ -442,17 +237,8 @@ def process_multimodal_data(
                 if frames is None:
                     logger.warning(f"Skipping (no frames): {video_path}")
                     continue
-                if bool(config.get("enable_augmentation", True)):
-                    from src.video_preprocess import augment_clip
-
-                    frames = augment_clip(
-                        frames,
-                        rotation_range=float(config.get("rotation_range", 15.0)),
-                        brightness_delta=float(config.get("brightness_range", 0.2)),
-                        horizontal_flip=bool(config.get("horizontal_flip", True)),
-                        stochastic_drop_prob=float(config.get("stochastic_drop_prob", 0.1)),
-                    )
-
+                # Deterministic cues only. Training batches are augmented later,
+                # inside the fold, from the RGB clips — not from this matrix.
                 motion_features = motion_extractor.extract(frames)
                 facial_features = facial_extractor.extract(frames)
                 gesture_features = gesture_extractor.extract(frames)
@@ -495,6 +281,10 @@ def train_single_fold(X_train, y_train, X_val, y_val, fold_dir, config, X_test=N
     """Nested protocol: selection (fit/monitor) or refit (full outer-train); score OUTER test when provided."""
     try:
         from models.multimodal import Multimodal
+        from src.fold_augmentation import eval_inputs, is_rgb_clips, prepare_fold_transform
+
+        if is_rgb_clips(X_train):
+            prepare_fold_transform(config, "cues")
         model = Multimodal(config)
         training_results = model.train(
             X_train, y_train, X_val, y_val, fold_dir,
@@ -502,6 +292,7 @@ def train_single_fold(X_train, y_train, X_val, y_val, fold_dir, config, X_test=N
         )
         eval_X = X_test if X_test is not None else X_val
         eval_y = y_test if y_test is not None else y_val
+        eval_X = eval_inputs(eval_X, config)
         eval_results = model.evaluate(eval_X, eval_y)
         results = {**training_results, **eval_results}
         model.clear_session()
@@ -619,12 +410,15 @@ def main():
         video_paths, labels, groups = load_data(config)
         config['cohort_video_ids'] = [Path(p).stem for p in video_paths]
 
-        # Process multimodal data (always extract all 3 cues; model selects inputs)
-        X, y, keep = process_multimodal_data(video_paths.tolist(), labels.tolist(), config)
+        # Deterministic RGB clips. Cue extraction and stochastic augmentation
+        # happen inside each fold, on training batches only.
+        from src.video_preprocess import decode_cohort_rgb
+        X, y, keep = decode_cohort_rgb(video_paths.tolist(), labels.tolist(), config)
         groups = np.asarray(groups)[keep]
         config["cohort_video_ids"] = [Path(video_paths[i]).stem for i in keep]
+        config["motion_active_threshold"] = getattr(std_config, "motion_active_threshold", 1.0)
 
-        logger.info(f"Dataset processed: {len(X)} modalities, {y.shape}, groups={len(groups)}")
+        logger.info(f"Dataset processed: clips {getattr(X, 'shape', type(X))}, y {y.shape}, groups={len(groups)}")
 
         # Create cross-validation framework
         from src.cross_validation import PureTFCrossValidation

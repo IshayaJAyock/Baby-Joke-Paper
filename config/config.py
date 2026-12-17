@@ -46,7 +46,8 @@ class StandardConfig:
     target_fps: float = 20.0                # Standardise timeline to 20 fps
     use_high_motion: bool = True            # Blend uniform + high optical-flow frames
     high_motion_ratio: float = 0.5
-    enable_augmentation: bool = True        # Rotation, brightness, flip, temporal jitter/drop
+    enable_augmentation: bool = True        # Training batches only, after the ChildID split
+    motion_active_threshold: float = 1.0   # Pixels; 8th motion feature is the fraction above this
     augmentation_probability: float = 0.5
     brightness_range: float = 0.2
     contrast_range: Tuple[float, float] = (0.8, 1.2)

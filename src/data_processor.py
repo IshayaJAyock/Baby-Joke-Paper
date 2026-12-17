@@ -42,6 +42,7 @@ class VideoMetadata:
     augmented: bool
     processing_time: float
 
+
 class PureTFDataProcessor:
     """Pure TensorFlow/Keras data processor for video classification"""
     
@@ -90,29 +91,13 @@ class PureTFDataProcessor:
             logger.warning(f"TensorFlow configuration failed: {e}")
     
     def _create_feature_extractor(self):
-        """Create ResNet50 feature extractor"""
+        """Frozen ImageNet ResNet-50 with caffe preprocessing applied upstream."""
         try:
-            base_model = tf.keras.applications.ResNet50(
-                weights='imagenet',
-                include_top=False,
-                input_shape=(*self.frame_size, 3),
-                pooling='avg'  # This already returns 2D features (batch_size, features)
-            )
-            
-            # Freeze base model
-            base_model.trainable = False
-            
-            # Create feature extractor
-            inputs = tf.keras.Input(shape=(*self.frame_size, 3))
-            x = base_model(inputs, training=False)
-            # No need for GlobalAveragePooling2D since pooling='avg' already does this
-            x = tf.keras.layers.Dropout(0.2)(x)
-            
-            feature_extractor = tf.keras.Model(inputs, x, name='feature_extractor')
-            
-            logger.info("Feature extractor created")
-            return feature_extractor
-            
+            from src.resnet_preprocess import ResNet50FrameEncoder
+
+            encoder = ResNet50FrameEncoder(frame_size=self.frame_size)
+            logger.info("Feature extractor created (ResNet-50 caffe preprocess)")
+            return encoder
         except Exception as e:
             logger.error(f"Failed to create feature extractor: {e}")
             raise
@@ -140,47 +125,32 @@ class PureTFDataProcessor:
             raise
     
     def _augment_frames_tf(self, frames: np.ndarray) -> np.ndarray:
-        """Spatial + temporal augmentation (methods.md)."""
-        try:
-            from src.video_preprocess import augment_clip
-
-            return augment_clip(
-                frames,
-                rotation_range=float(self.config.get("rotation_range", 15.0)),
-                brightness_delta=float(self.config.get("brightness_range", 0.2)),
-                horizontal_flip=bool(self.config.get("horizontal_flip", True)),
-                temporal_jitter=True,
-                stochastic_drop_prob=float(self.config.get("stochastic_drop_prob", 0.1)),
-            )
-        except Exception as e:
-            logger.warning(f"Augmentation failed: {e}")
-            return frames
+        """Removed from the cache path. Augmentation belongs in src.fold_augmentation."""
+        raise RuntimeError(
+            "Do not augment frames before ChildID splitting. "
+            "Use src.fold_augmentation on training batches only."
+        )
     
     def _extract_features_tf(self, frames: np.ndarray) -> np.ndarray:
-        """Extract features using TensorFlow"""
+        """ResNet-50 embeddings after caffe preprocessing of RGB frames."""
         try:
-            # Ensure frames are in correct format
-            if len(frames.shape) == 4:  # (frames, height, width, channels)
-                # Process each frame
-                features = []
-                for frame in frames:
-                    frame_batch = np.expand_dims(frame, axis=0)
-                    frame_features = self.feature_extractor(frame_batch, training=False)
-                    # Squeeze to remove batch dimension: (1, feature_dim) -> (feature_dim,)
-                    features.append(frame_features.numpy().squeeze(0))
-                
-                return np.array(features)
-            else:
+            if len(frames.shape) != 4:
                 raise ValueError(f"Invalid frames shape: {frames.shape}")
-                
+            return self.feature_extractor.embed_clip(frames)
         except Exception as e:
             logger.error(f"Feature extraction failed: {e}")
             raise
     
     def _get_cache_path(self, video_path: str, augmented: bool = False) -> Path:
-        """Get cache file path"""
+        """Cache path for unaugmented ResNet-50 caffe embeddings only."""
+        from src.fold_augmentation import assert_no_cached_augmentation
+
+        assert_no_cached_augmentation(augmented)
         video_name = Path(video_path).stem
-        cache_key = f"{video_name}_{augmented}_{self.max_frames}_{self.frame_size}"
+        cache_key = (
+            f"{video_name}_unaugmented_resnet50_caffe_rgb_"
+            f"{self.max_frames}_{self.frame_size[0]}x{self.frame_size[1]}"
+        )
         cache_hash = hashlib.md5(cache_key.encode()).hexdigest()
         return self.cache_dir / f"{cache_hash}.pkl"
     
@@ -250,8 +220,11 @@ class PureTFDataProcessor:
             return False
     
     def process_video(self, video_path: str, label: int, augmented: bool = False) -> Tuple[np.ndarray, VideoMetadata]:
-        """Process a single video"""
+        """Process one unaugmented video to ResNet-50 embeddings."""
         try:
+            from src.fold_augmentation import assert_no_cached_augmentation
+
+            assert_no_cached_augmentation(augmented)
             start_time = time.time()
             
             # Check cache first
@@ -260,12 +233,9 @@ class PureTFDataProcessor:
             if cached_result:
                 return cached_result
             
-            # Extract frames
+            # Deterministic RGB frames. Training-time augmentation happens later,
+            # inside the fold, on raw clips — not on a cached embedding.
             frames = self._extract_frames_tf(video_path)
-            
-            # Augment if requested
-            if augmented:
-                frames = self._augment_frames_tf(frames)
             
             # Extract features
             features = self._extract_features_tf(frames)

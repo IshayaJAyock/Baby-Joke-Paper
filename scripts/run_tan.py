@@ -166,6 +166,10 @@ def train_single_fold(X_train, y_train, X_val, y_val, fold_dir, config, X_test=N
     """Nested protocol: selection (fit/monitor) or refit (full outer-train); score OUTER test when provided."""
     try:
         from models.tan import TAN
+        from src.fold_augmentation import eval_inputs, is_rgb_clips, prepare_fold_transform
+
+        if is_rgb_clips(X_train):
+            prepare_fold_transform(config, "resnet50")
         model = TAN(config)
         training_results = model.train(
             X_train, y_train, X_val, y_val, fold_dir,
@@ -173,6 +177,7 @@ def train_single_fold(X_train, y_train, X_val, y_val, fold_dir, config, X_test=N
         )
         eval_X = X_test if X_test is not None else X_val
         eval_y = y_test if y_test is not None else y_val
+        eval_X = eval_inputs(eval_X, config)
         eval_results = model.evaluate(eval_X, eval_y)
         results = {**training_results, **eval_results}
         model.clear_session()
@@ -238,20 +243,14 @@ def main():
         video_paths, labels, groups = load_data(config)
         config['cohort_video_ids'] = [Path(p).stem for p in video_paths]
         
-        # Create data processor
-        from src.data_processor import PureTFDataProcessor
-        data_processor = PureTFDataProcessor(config)
-        
-        # Clear corrupted cache
-        logger.info("Clearing corrupted cache...")
-        data_processor.clear_corrupted_cache()
-        
-        # Process dataset
-        logger.info("Processing dataset...")
-        X, y, metadata = data_processor.process_dataset(
-            video_paths.tolist(), labels.tolist(), 
-            augmented=bool(config.get('enable_augmentation', True)), cache_results=True
-        )
+        # Deterministic RGB clips. ResNet-50 caffe embeddings are computed inside
+        # the fold, after training-only augmentation. Monitor and test clips are
+        # embedded without augmentation.
+        from src.video_preprocess import decode_cohort_rgb
+        logger.info("Decoding unaugmented RGB clips...")
+        X, y, keep = decode_cohort_rgb(video_paths.tolist(), labels.tolist(), config)
+        groups = np.asarray(groups)[keep]
+        config["cohort_video_ids"] = [Path(video_paths[i]).stem for i in keep]
         
         logger.info(f"Dataset processed: {X.shape}, {y.shape}")
         

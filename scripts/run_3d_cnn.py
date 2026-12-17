@@ -161,60 +161,20 @@ def load_data(config: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray, np.ndarra
         logger.error(f"Data loading failed: {e}")
         raise
 
-def process_videos_for_3d_cnn(video_paths: List[str], labels: List[int], config: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
-    """Process videos for 3D CNN using methods-aligned frame sampling."""
-    try:
-        from src.video_preprocess import sample_video_frames, augment_clip
+def process_videos_for_3d_cnn(video_paths: List[str], labels: List[int], config: Dict[str, Any]):
+    """Deterministic RGB uint8 clips. Augmentation is applied later, in-fold."""
+    from src.video_preprocess import decode_cohort_rgb
 
-        logger.info("Processing videos for 3D CNN (methods-aligned preprocess)...")
-        all_frames = []
-        all_labels = []
-        target = (int(config["frame_height"]), int(config["frame_width"]))
-
-        for i, (video_path, label) in enumerate(zip(video_paths, labels)):
-            try:
-                frames = sample_video_frames(
-                    video_path,
-                    max_frames=int(config["max_frames"]),
-                    target_size=target,
-                    target_fps=float(config.get("target_fps", 20.0)),
-                    use_high_motion=bool(config.get("use_high_motion", True)),
-                    to_rgb=True,
-                    normalize=True,
-                )
-                if frames is None:
-                    logger.warning(f"No frames extracted from: {video_path}")
-                    continue
-                if bool(config.get("enable_augmentation", True)):
-                    frames = augment_clip(
-                        frames,
-                        rotation_range=float(config.get("rotation_range", 15.0)),
-                        brightness_delta=float(config.get("brightness_range", 0.2)),
-                        horizontal_flip=bool(config.get("horizontal_flip", True)),
-                        stochastic_drop_prob=float(config.get("stochastic_drop_prob", 0.1)),
-                    )
-                all_frames.append(np.asarray(frames, dtype=np.float32))
-                all_labels.append(label)
-                if (i + 1) % 100 == 0:
-                    logger.info(f"Processed {i + 1}/{len(video_paths)} videos")
-            except Exception as e:
-                logger.warning(f"Error processing video {video_path}: {e}")
-                continue
-
-        if not all_frames:
-            raise ValueError("No videos processed successfully")
-        X = np.array(all_frames)
-        y = np.array(all_labels)
-        logger.info(f"Videos processed: {X.shape}, {y.shape}")
-        return X, y
-    except Exception as e:
-        logger.error(f"Video processing failed: {e}")
-        raise
+    return decode_cohort_rgb(video_paths, labels, config)
 
 def train_single_fold(X_train, y_train, X_val, y_val, fold_dir, config, X_test=None, y_test=None):
     """Nested protocol: selection (fit/monitor) or refit (full outer-train); score OUTER test when provided."""
     try:
         from models.cnn_3d import CNN3D
+        from src.fold_augmentation import eval_inputs, is_rgb_clips, prepare_fold_transform
+
+        if is_rgb_clips(X_train):
+            prepare_fold_transform(config, "rgb01")
         model = CNN3D(config)
         training_results = model.train(
             X_train, y_train, X_val, y_val, fold_dir,
@@ -222,6 +182,7 @@ def train_single_fold(X_train, y_train, X_val, y_val, fold_dir, config, X_test=N
         )
         eval_X = X_test if X_test is not None else X_val
         eval_y = y_test if y_test is not None else y_val
+        eval_X = eval_inputs(eval_X, config)
         eval_results = model.evaluate(eval_X, eval_y)
         results = {**training_results, **eval_results}
         model.clear_session()
@@ -285,8 +246,10 @@ def main():
         video_paths, labels, groups = load_data(config)
         config['cohort_video_ids'] = [Path(p).stem for p in video_paths]
         
-        # Process videos for 3D CNN
-        X, y = process_videos_for_3d_cnn(video_paths.tolist(), labels.tolist(), config)
+        # Deterministic RGB clips. Training batches are augmented inside each fold.
+        X, y, keep = process_videos_for_3d_cnn(video_paths.tolist(), labels.tolist(), config)
+        groups = np.asarray(groups)[keep]
+        config["cohort_video_ids"] = [Path(video_paths[i]).stem for i in keep]
         
         logger.info(f"Dataset processed: {X.shape}, {y.shape}")
         

@@ -308,18 +308,21 @@ class TAN:
                 enable_callbacks = False
             callbacks = self._create_callbacks(model_dir) if enable_callbacks else []
             
-            # Train model
+            from src.fold_augmentation import fit_model
+
             start_time = time.time()
-            history = self.model.fit(
-                X_train, y_train_cat,
-                validation_data=(X_val, y_val_cat) if enable_callbacks else None,
+            history = fit_model(
+                self.model,
+                X_train,
+                y_train_cat,
+                X_val,
+                y_val_cat,
+                config=self.config,
                 epochs=epochs,
-                batch_size=self.config.get('batch_size', 16),
                 callbacks=callbacks,
                 class_weight=self.config.get('class_weight'),
-                verbose=1,
-                use_multiprocessing=False,
-                workers=1
+                batch_size=int(self.config.get('batch_size', 16)),
+                use_validation=enable_callbacks,
             )
             
             training_time = time.time() - start_time

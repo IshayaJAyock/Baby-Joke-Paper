@@ -55,7 +55,7 @@ from config.config import set_random_seeds  # noqa: E402
 VARIANT_META = {
     "cue_motion": {
         "family": "cues_alone",
-        "description": "(i) motion cue alone (Farneback 8-d)",
+        "description": "(i) motion cue alone (Farneback 8-d; last dim is active-pixel fraction)",
     },
     "cue_face": {
         "family": "cues_alone",
@@ -101,8 +101,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument(
         "--feature-cache",
         type=str,
-        default="data/cache/multimodal_features.npz",
-        help="NPZ cache for extracted motion/face/hands features",
+        default="data/cache/rgb_clips_unaugmented_v1.npz",
+        help="NPZ cache of deterministic unaugmented RGB clips (not cue features)",
     )
     p.add_argument(
         "--max-videos",
@@ -158,6 +158,7 @@ def _build_base_config(args: argparse.Namespace) -> Dict[str, Any]:
         "brightness_range": getattr(std, "brightness_range", 0.2),
         "horizontal_flip": getattr(std, "horizontal_flip", True),
         "stochastic_drop_prob": getattr(std, "stochastic_drop_prob", 0.1),
+        "motion_active_threshold": getattr(std, "motion_active_threshold", 1.0),
 
         "num_epochs": args.epochs or std.num_epochs,
         "early_stopping_patience": std.early_stopping_patience,
@@ -171,14 +172,15 @@ def _build_base_config(args: argparse.Namespace) -> Dict[str, Any]:
     return cfg
 
 
-def _load_or_extract_features(
+def _load_or_decode_clips(
     config: Dict[str, Any],
     cache_path: Path,
     max_videos: int,
     force_reextract: bool,
-) -> Tuple[List[np.ndarray], np.ndarray, np.ndarray]:
-    """Return X=[motion,face,hands], y, groups. Extract once; reuse across variants."""
-    from scripts.run_multimodal import load_data, process_multimodal_data
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return unaugmented RGB clips, y, groups. Cue features are not cached."""
+    from scripts.run_multimodal import load_data
+    from src.video_preprocess import decode_cohort_rgb
 
     video_paths, labels, groups = load_data(config)
     if max_videos and max_videos > 0:
@@ -189,29 +191,30 @@ def _load_or_extract_features(
 
     cache_path = Path(cache_path)
     if cache_path.exists() and not force_reextract:
-        logger.info(f"Loading cached multimodal features from {cache_path}")
+        logger.info(f"Loading cached unaugmented RGB clips from {cache_path}")
         z = np.load(cache_path, allow_pickle=True)
-        # Validate length match
-        if int(z["y"].shape[0]) == len(labels) and np.array_equal(z["y"], labels):
-            X = [z["motion"], z["facial"], z["gesture"]]
-            groups = z["groups"] if "groups" in z.files else groups
-            return X, labels, groups
-        logger.warning("Feature cache mismatch with current labels; re-extracting")
+        if "clips" in z.files and int(z["y"].shape[0]) == len(z["clips"]) and z["clips"].ndim == 5:
+            if int(z["y"].shape[0]) == len(labels) and np.array_equal(z["y"], labels):
+                groups_out = z["groups"] if "groups" in z.files else groups
+                config["cohort_video_ids"] = [
+                    Path(str(p)).stem for p in z["video_paths"]
+                ] if "video_paths" in z.files else [Path(p).stem for p in video_paths]
+                return z["clips"], z["y"], np.asarray(groups_out)
+        logger.warning("Clip cache is not an unaugmented RGB tensor; decoding again")
 
-    X, y, keep = process_multimodal_data(video_paths.tolist(), labels.tolist(), config)
+    X, y, keep = decode_cohort_rgb(video_paths.tolist(), labels.tolist(), config)
     groups = np.asarray(groups)[keep]
     kept_paths = np.asarray(video_paths)[keep]
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         cache_path,
-        motion=X[0],
-        facial=X[1],
-        gesture=X[2],
+        clips=X,
         y=y,
         groups=np.asarray(groups),
         video_paths=kept_paths,
     )
-    logger.info(f"Saved feature cache → {cache_path}")
+    logger.info(f"Saved unaugmented RGB clip cache → {cache_path}")
+    config["cohort_video_ids"] = [Path(str(p)).stem for p in kept_paths]
     return X, y, groups
 
 
@@ -225,7 +228,7 @@ def _mean_fold_accuracy(results: Dict[str, Any]) -> Tuple[float, float]:
 
 def run_one_variant(
     variant: str,
-    X: List[np.ndarray],
+    X: np.ndarray,
     y: np.ndarray,
     groups: np.ndarray,
     base_config: Dict[str, Any],
@@ -285,17 +288,12 @@ def main() -> None:
     out_dir = Path(base["results_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    X, y, groups = _load_or_extract_features(
+    X, y, groups = _load_or_decode_clips(
         base,
         Path(args.feature_cache),
         max_videos=args.max_videos,
         force_reextract=args.force_reextract,
     )
-    cache = Path(args.feature_cache)
-    if cache.exists():
-        z = np.load(cache, allow_pickle=True)
-        if 'video_paths' in z.files:
-            base['cohort_video_ids'] = [Path(str(p)).stem for p in z['video_paths']]
 
     rows: List[Dict[str, Any]] = []
     for variant in variants:

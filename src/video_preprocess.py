@@ -6,9 +6,13 @@ Implements:
   - Fixed-length T=20 sequences with intelligent edge padding
   - Uniform temporal sampling blended with high optical-flow frame selection
   - Spatial augmentations (rotation, brightness, horizontal flip) and
-    temporal perturbations (jitter, stochastic frame dropping)
+    temporal perturbations (jitter, stochastic frame dropping), applied
+    later and only to training batches (see src/fold_augmentation.py)
 
 Audio is never decoded. This module is shared by RGB and multi-cue runners.
+``sample_video_frames`` always returns deterministic RGB. The only BGR
+arrays in this module are the raw OpenCV frames inside the decoder, and
+they are converted before any model or cue extractor sees them.
 """
 
 from __future__ import annotations
@@ -71,8 +75,57 @@ def standardize_fps_timeline(
     return idx
 
 
+def as_rgb_uint8(frame: np.ndarray) -> np.ndarray:
+    """Return an RGB uint8 image without swapping channels.
+
+    Integer arrays are treated as already-scaled RGB. Floating arrays whose
+    maximum is at most 1.5 are treated as unit-interval RGB and scaled by 255.
+    """
+    x = np.asarray(frame)
+    if x.ndim != 3 or x.shape[-1] != 3:
+        raise ValueError(f"Expected HxWx3 RGB frame, got shape {x.shape}")
+    if np.issubdtype(x.dtype, np.integer):
+        return np.clip(x, 0, 255).astype(np.uint8, copy=False)
+    xf = x.astype(np.float32, copy=False)
+    peak = float(np.max(xf)) if xf.size else 0.0
+    if peak <= 1.5:
+        xf = xf * 255.0
+    return np.clip(xf, 0, 255).astype(np.uint8)
+
+
+def rgb_to_gray(frame: np.ndarray) -> np.ndarray:
+    """Grayscale from an RGB frame. Do not use COLOR_BGR2GRAY on these arrays."""
+    return cv2.cvtColor(as_rgb_uint8(frame), cv2.COLOR_RGB2GRAY)
+
+
+def motion_stats_from_flow(flow: np.ndarray, threshold: float = 1.0) -> list:
+    """Eight motion summaries. The last entry is an active-pixel fraction.
+
+    Mean Farneback magnitude is stored once (index 0). Index 7 is the
+    proportion of pixels whose magnitude exceeds ``threshold`` (pixels),
+    which is a different quantity from the mean magnitude.
+    """
+    magnitude, angle = cv2.cartToPolar(flow[..., 0], flow[..., 1])
+    active = float(np.mean(magnitude > float(threshold)))
+    return [
+        float(np.mean(magnitude)),
+        float(np.std(magnitude)),
+        float(np.max(magnitude)),
+        float(np.mean(angle)),
+        float(np.std(angle)),
+        float(np.mean(flow[..., 0])),
+        float(np.mean(flow[..., 1])),
+        active,
+    ]
+
+
 def optical_flow_magnitudes(frames_bgr: Sequence[np.ndarray]) -> np.ndarray:
-    """Per-frame mean Farneback flow magnitude (frame 0 = 0)."""
+    """Per-frame mean Farneback flow magnitude (frame 0 = 0).
+
+    ``frames_bgr`` are raw OpenCV frames, before the RGB conversion in
+    ``sample_video_frames``. Cue extractors must not call this on RGB clips;
+    they use ``rgb_to_gray``.
+    """
     if len(frames_bgr) == 0:
         return np.zeros(0, dtype=np.float32)
     mags = np.zeros(len(frames_bgr), dtype=np.float32)
@@ -238,6 +291,49 @@ def augment_clip(
     return x.astype(np.float32)
 
 
+def decode_cohort_rgb(
+    video_paths: Sequence[str],
+    labels: Sequence[int],
+    config: Optional[Dict[str, Any]] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Deterministic unaugmented RGB clips, aligned with kept labels.
+
+    Returns ``(clips, y, keep_indices)``. ``clips`` is uint8 ``(N, T, H, W, 3)``.
+    Stochastic augmentation is intentionally not applied here.
+    """
+    cfg = methods_preprocess_config(config)
+    target = (int(cfg["frame_height"]), int(cfg["frame_width"]))
+    clips: List[np.ndarray] = []
+    keep: List[int] = []
+    labels_arr = np.asarray(list(labels))
+    paths = list(video_paths)
+    for i, video_path in enumerate(paths):
+        frames = sample_video_frames(
+            video_path,
+            max_frames=int(cfg["max_frames"]),
+            target_size=target,
+            target_fps=float(cfg["target_fps"]),
+            use_high_motion=bool(cfg["use_high_motion"]),
+            high_motion_ratio=float(cfg["high_motion_ratio"]),
+            to_rgb=True,
+            normalize=False,
+        )
+        if frames is None:
+            logger.warning(f"Skipping (no frames): {video_path}")
+            continue
+        clips.append(np.asarray(frames))
+        keep.append(i)
+        if (i + 1) % 100 == 0:
+            logger.info(f"Decoded {i + 1}/{len(paths)} videos")
+    if not clips:
+        raise RuntimeError("No videos decoded to RGB clips")
+    keep_arr = np.asarray(keep, dtype=np.int64)
+    X = np.stack(clips, axis=0)
+    y = labels_arr[keep_arr]
+    logger.info(f"Decoded {len(keep_arr)} / {len(paths)} unaugmented RGB clips {X.shape}")
+    return X, np.asarray(y), keep_arr
+
+
 def methods_preprocess_config(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Defaults matching methods.md Appendix A.3 / preprocessing section."""
     cfg = dict(config or {})
@@ -249,6 +345,7 @@ def methods_preprocess_config(config: Optional[Dict[str, Any]] = None) -> Dict[s
         "use_high_motion": bool(cfg.get("use_high_motion", True)),
         "high_motion_ratio": float(cfg.get("high_motion_ratio", 0.5)),
         "enable_augmentation": bool(cfg.get("enable_augmentation", True)),
+        "motion_active_threshold": float(cfg.get("motion_active_threshold", 1.0)),
         "rotation_range": float(cfg.get("rotation_range", 15.0)),
         "brightness_delta": float(cfg.get("brightness_range", cfg.get("brightness_delta", 0.2))),
         "horizontal_flip": bool(cfg.get("horizontal_flip", True)),

@@ -62,9 +62,9 @@ Joke-type accuracy is **not** a validated measure of responsive caregiving, reci
 Implemented in `src/video_preprocess.py` to match `methods.md`:
 
 1. **20 fps timeline** remapping, then **T = 20** frames at **224×224** RGB (audio unused).
-2. **Uniform ∪ high-motion** selection (Farneback magnitudes) with intelligent edge padding.
-3. **Augmentation on** by default: rotation (±15°), brightness, horizontal flip, temporal jitter, stochastic frame drop.
-4. **ResNet-50** (ImageNet) frame embeddings for CNN-LSTM / TAN; MediaPipe face/hands + Farneback motion for multi-cue.
+2. **Uniform ∪ high-motion** selection (Farneback magnitudes). Clips shorter than 20 frames repeat the first and last frame alternately.
+3. **Augmentation after the ChildID split, on training batches only** (`src/fold_augmentation.py`): rotation (±15°), brightness, horizontal flip, temporal jitter, stochastic frame drop. Monitor and test clips stay deterministic and are not cached in augmented form.
+4. **ResNet-50** (ImageNet) frame embeddings for CNN-LSTM / TAN after caffe `preprocess_input` (`src/resnet_preprocess.py`). MediaPipe face/hands + Farneback motion for multi-cue (`src/cues.py`). The eighth motion value is the fraction of pixels above a 1-pixel flow threshold.
 
 ```python
 from src.video_preprocess import sample_video_frames, augment_clip
